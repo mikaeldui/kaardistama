@@ -1,14 +1,300 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! A blocking client for the Estonian In-AKS address gazetteer.
+//!
+//! ```
+//! use kaardistama::{Client, Feature, Search};
+//!
+//! # fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let search = Search::address("Mustamäe tee 51")
+//!     .features([Feature::Building, Feature::CadastralUnit]);
+//! let response = Client::new().search(&search)?;
+//! for address in response.addresses {
+//!     println!("{}", address.pikkaadress.as_deref().unwrap_or(""));
+//! }
+//! # Ok(())
+//! # }
+//! ```
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// The public JSON gazetteer endpoint.
+pub const GAZETTEER_URL: &str = "https://inaadress.maaamet.ee/inaadress/gazetteer";
+
+/// Address object types supported by object-based searches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Feature {
+    AdministrativeUnit,
+    SmallPlace,
+    CadastralUnit,
+    Street,
+    Building,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+impl Feature {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::AdministrativeUnit => "EHAK",
+            Self::SmallPlace => "VAIKEKOHT",
+            Self::CadastralUnit => "KATASTRIYKSUS",
+            Self::Street => "TANAV",
+            Self::Building => "EHITISHOONE",
+        }
     }
+}
+
+/// How the service searches for apartments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Apartments {
+    Exclude,
+    Include,
+    WithoutBuilding,
+}
+
+impl Apartments {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Exclude => "0",
+            Self::Include => "1",
+            Self::WithoutBuilding => "2",
+        }
+    }
+}
+
+/// Historical address lookup. Omitting this filter uses the service default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum History {
+    Exclude,
+    Since(u16),
+}
+
+/// Search criterion. Coordinates are the service's L-EST97 x (easting,
+/// six digits) and y (northing, seven digits), not latitude and longitude.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Criterion {
+    Address(String),
+    AddressId(String),
+    ObjectIds(Vec<String>),
+    BuildingId(String),
+    Coordinates { x: f64, y: f64 },
+}
+
+/// A gazetteer query with optional filters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Search {
+    pub criterion: Criterion,
+    pub features: Vec<Feature>,
+    pub apartments: Option<Apartments>,
+    pub results: Option<u8>,
+    pub ehak: Option<String>,
+    pub geometry: Option<bool>,
+    pub unique: Option<bool>,
+    pub nearest: Option<bool>,
+    pub radius: Option<u32>,
+    pub history: Option<History>,
+    pub assistants: Option<bool>,
+    pub points_of_interest: Option<bool>,
+    pub place_names: Option<bool>,
+    pub related_objects: Option<bool>,
+    pub register_relations: Option<bool>,
+    pub building_data: Option<bool>,
+    pub apartment_data: Option<bool>,
+    pub technical_addresses: Option<bool>,
+    pub unregistered_parcels: Option<bool>,
+}
+
+impl Search {
+    pub fn new(criterion: Criterion) -> Self {
+        Self {
+            criterion,
+            features: Vec::new(),
+            apartments: None,
+            results: None,
+            ehak: None,
+            geometry: None,
+            unique: None,
+            nearest: None,
+            radius: None,
+            history: None,
+            assistants: None,
+            points_of_interest: None,
+            place_names: None,
+            related_objects: None,
+            register_relations: None,
+            building_data: None,
+            apartment_data: None,
+            technical_addresses: None,
+            unregistered_parcels: None,
+        }
+    }
+
+    pub fn address(address: impl Into<String>) -> Self {
+        Self::new(Criterion::Address(address.into()))
+    }
+
+    pub fn features(mut self, features: impl IntoIterator<Item = Feature>) -> Self {
+        self.features = features.into_iter().collect();
+        self
+    }
+
+    fn parameters(&self) -> Vec<(&'static str, String)> {
+        let mut params = Vec::new();
+        match &self.criterion {
+            Criterion::Address(value) => params.push(("address", value.clone())),
+            Criterion::AddressId(value) => params.push(("adrid", value.clone())),
+            Criterion::ObjectIds(values) => params.push(("adsoid", values.join(","))),
+            Criterion::BuildingId(value) => params.push(("hooneoid", value.clone())),
+            Criterion::Coordinates { x, y } => {
+                params.push(("x", x.to_string()));
+                params.push(("y", y.to_string()));
+            }
+        }
+        if !self.features.is_empty() {
+            params.push((
+                "features",
+                self.features
+                    .iter()
+                    .map(|f| f.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ));
+        }
+        if let Some(value) = self.apartments {
+            params.push(("appartment", value.as_str().into()));
+        }
+        if let Some(value) = self.results {
+            params.push(("results", value.to_string()));
+        }
+        if let Some(value) = &self.ehak {
+            params.push(("ehak", value.clone()));
+        }
+        for (name, value) in [
+            ("geometry", self.geometry),
+            ("unik", self.unique),
+            ("nearest", self.nearest),
+            ("help", self.assistants),
+            ("poi", self.points_of_interest),
+            ("knr", self.place_names),
+            ("seos", self.related_objects),
+            ("seosreg", self.register_relations),
+            ("ehr1", self.building_data),
+            ("ehr2", self.apartment_data),
+            ("tech", self.technical_addresses),
+            ("ky", self.unregistered_parcels),
+        ] {
+            if let Some(value) = value {
+                params.push((name, if value { "1" } else { "0" }.into()));
+            }
+        }
+        if let Some(value) = self.radius {
+            params.push(("radius", value.to_string()));
+        }
+        if let Some(value) = self.history {
+            params.push((
+                "ihist",
+                match value {
+                    History::Exclude => "0".into(),
+                    History::Since(year) => year.to_string(),
+                },
+            ));
+        }
+        params
+    }
+}
+
+/// A reusable HTTP client. Use [`Client::with_endpoint`] for an alternate
+/// gazetteer endpoint or a test server.
+#[derive(Debug, Clone)]
+pub struct Client {
+    http: reqwest::blocking::Client,
+    endpoint: reqwest::Url,
+}
+
+impl Default for Client {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Client {
+    pub fn new() -> Self {
+        Self {
+            http: reqwest::blocking::Client::new(),
+            endpoint: GAZETTEER_URL.parse().expect("valid gazetteer URL"),
+        }
+    }
+
+    pub fn with_endpoint(endpoint: reqwest::Url) -> Self {
+        Self {
+            endpoint,
+            ..Self::new()
+        }
+    }
+
+    /// Performs a search. HTTP and JSON errors are returned as errors; the
+    /// service's own error code, if any, is available in [`Response::error`].
+    pub fn search(&self, search: &Search) -> Result<Response, reqwest::Error> {
+        self.http
+            .get(self.endpoint.clone())
+            .query(&search.parameters())
+            .send()?
+            .error_for_status()?
+            .json()
+    }
+}
+
+/// JSON gazetteer response. Unknown fields are retained for forward compatibility.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Response {
+    #[serde(default)]
+    pub addresses: Vec<Address>,
+    #[serde(default)]
+    pub appartments: Vec<Apartment>,
+    pub error: Option<String>,
+    pub host: Option<String>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, Value>,
+}
+
+/// Address fields use the names and string representations returned by In-AKS.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Address {
+    pub pikkaadress: Option<String>,
+    pub taisaadress: Option<String>,
+    pub ipikkaadress: Option<String>,
+    pub aadresstekst: Option<String>,
+    #[serde(rename = "liikVal")]
+    pub liik_val: Option<String>,
+    pub tunnus: Option<String>,
+    pub ads_oid: Option<String>,
+    pub adr_id: Option<String>,
+    pub adob_id: Option<String>,
+    pub maakond: Option<String>,
+    pub omavalitsus: Option<String>,
+    pub asustusyksus: Option<String>,
+    pub liikluspind: Option<String>,
+    pub aadress_nr: Option<String>,
+    pub kort_nr: Option<String>,
+    pub sihtnumber: Option<String>,
+    pub viitepunkt_x: Option<String>,
+    pub viitepunkt_y: Option<String>,
+    pub viitepunkt_l: Option<String>,
+    pub viitepunkt_b: Option<String>,
+    pub kvaliteet: Option<String>,
+    #[serde(default)]
+    pub appartments: Vec<Apartment>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, Value>,
+}
+
+/// An apartment associated with an address.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Apartment {
+    pub tahis: Option<String>,
+    pub ads_oid: Option<String>,
+    pub adr_id: Option<String>,
+    pub adob_id: Option<String>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, Value>,
 }
