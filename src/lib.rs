@@ -1,12 +1,12 @@
-//! A blocking client for the Estonian In-AKS address gazetteer.
+//! An async client for the Estonian In-AKS address gazetteer.
 //!
 //! ```
 //! use kaardistama::{Client, Feature, Search};
 //!
-//! # fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let search = Search::address("Mustamäe tee 51")
 //!     .features([Feature::Building, Feature::CadastralUnit]);
-//! let response = Client::new().search(&search)?;
+//! let response = Client::new().search(&search).await?;
 //! for address in response.addresses {
 //!     println!("{}", address.pikkaadress.as_deref().unwrap_or(""));
 //! }
@@ -397,11 +397,11 @@ impl Search {
     }
 }
 
-/// A reusable HTTP client. Use [`Client::with_endpoint`] for an alternate
-/// gazetteer endpoint or a test server.
+/// A reusable asynchronous HTTP client. Use [`Client::with_endpoint`] for an
+/// alternate gazetteer endpoint or a test server.
 #[derive(Debug, Clone)]
 pub struct Client {
-    http: reqwest::blocking::Client,
+    http: reqwest::Client,
     endpoint: reqwest::Url,
     xml_endpoint: reqwest::Url,
 }
@@ -415,7 +415,7 @@ impl Default for Client {
 impl Client {
     pub fn new() -> Self {
         Self {
-            http: reqwest::blocking::Client::new(),
+            http: reqwest::Client::new(),
             endpoint: GAZETTEER_URL.parse().expect("valid gazetteer URL"),
             xml_endpoint: XML_SERVICE_URL.parse().expect("valid XML service URL"),
         }
@@ -440,27 +440,28 @@ impl Client {
     /// Performs a search. Documented service error codes are returned as
     /// [`ClientError::Api`], including when the service uses a non-success HTTP
     /// status. Other HTTP, transport, and JSON errors have distinct variants.
-    pub fn search(&self, search: &Search) -> Result<Response, ClientError> {
-        let body = self.get_text(self.endpoint.clone(), search, None)?;
-        let mut response: Response = serde_json::from_str(&body).map_err(ClientError::Decode)?;
-        if let Some(error) = response.error.take() {
-            return Err(ClientError::Api(error));
-        }
-        Ok(response)
+    pub async fn search(&self, search: &Search) -> Result<Response, ClientError> {
+        let body = self.get_text(self.endpoint.clone(), search, None).await?;
+        parse_response(&body)
     }
 
     /// Query the XML service with the same search parameters. Returns the
     /// complete XML document; the guide does not specify a complete XML schema.
-    pub fn search_xml(&self, search: &Search) -> Result<String, ClientError> {
-        self.get_text(self.xml_endpoint.clone(), search, None)
+    pub async fn search_xml(&self, search: &Search) -> Result<String, ClientError> {
+        self.get_text(self.xml_endpoint.clone(), search, None).await
     }
 
     /// Request JSONP. The returned JavaScript is not evaluated by this library.
-    pub fn search_jsonp(&self, search: &Search, callback: &str) -> Result<String, ClientError> {
+    pub async fn search_jsonp(
+        &self,
+        search: &Search,
+        callback: &str,
+    ) -> Result<String, ClientError> {
         self.get_text(self.endpoint.clone(), search, Some(callback))
+            .await
     }
 
-    fn get_text(
+    async fn get_text(
         &self,
         endpoint: reqwest::Url,
         search: &Search,
@@ -470,22 +471,36 @@ impl Client {
         if let Some(callback) = callback {
             request = request.query(&[("callback", callback)]);
         }
-        let response = request.send().map_err(ClientError::Transport)?;
+        let response = request.send().await.map_err(ClientError::Transport)?;
         let status = response.status();
-        let body = response.text().map_err(ClientError::Transport)?;
-        if status.is_success() {
-            if callback.is_some()
-                && let Some(error) = parse_api_error(&body)
-            {
-                return Err(ClientError::Api(error));
-            }
-            return Ok(body);
-        }
-        if let Some(error) = parse_api_error(&body) {
+        let body = response.text().await.map_err(ClientError::Transport)?;
+        check_body(status, body, callback.is_some())
+    }
+}
+
+fn parse_response(body: &str) -> Result<Response, ClientError> {
+    let mut response: Response = serde_json::from_str(body).map_err(ClientError::Decode)?;
+    if let Some(error) = response.error.take() {
+        return Err(ClientError::Api(error));
+    }
+    Ok(response)
+}
+
+fn check_body(
+    status: reqwest::StatusCode,
+    body: String,
+    jsonp: bool,
+) -> Result<String, ClientError> {
+    if status.is_success() {
+        if jsonp && let Some(error) = parse_api_error(&body) {
             return Err(ClientError::Api(error));
         }
-        Err(ClientError::HttpStatus { status, body })
+        return Ok(body);
     }
+    if let Some(error) = parse_api_error(&body) {
+        return Err(ClientError::Api(error));
+    }
+    Err(ClientError::HttpStatus { status, body })
 }
 
 fn parse_api_error(body: &str) -> Option<ApiError> {
