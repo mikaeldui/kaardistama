@@ -9,6 +9,11 @@ It uses the JSON service and a blocking HTTP client.
 kaardistama = "0"
 ```
 
+## Development
+
+Open the repository in a VS Code Dev Container to get a Rust toolchain with
+Rust Analyzer, Clippy and rustfmt. Run the test suite with `cargo test`.
+
 ```rust,no_run
 use kaardistama::{Apartments, Client, Feature, Search};
 
