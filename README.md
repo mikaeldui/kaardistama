@@ -2,7 +2,7 @@
 
 A Rust client for the Estonian Land and Spatial Development Board's
 [In-AKS address gazetteer](In-AKS%20arendusjuhend.md).
-It uses a blocking HTTP client.
+It uses an async HTTP client (`reqwest`) and needs an async runtime such as Tokio.
 
 ```toml
 [dependencies]
@@ -17,13 +17,14 @@ Rust Analyzer, Clippy and rustfmt. Run the test suite with `cargo test`.
 ```rust,no_run
 use kaardistama::{Apartments, Client, Feature, Search};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut search = Search::address("Mustamäe tee 51")
         .features([Feature::Building, Feature::CadastralUnit]);
     search.apartments = Some(Apartments::Include);
     search.results = Some(20);
 
-    let response = Client::new().search(&search)?;
+    let response = Client::new().search(&search).await?;
     if let Some(error) = &response.error {
         eprintln!("Gazetteer error: {error}");
     }
@@ -56,8 +57,7 @@ without executing it. `Client::with_endpoint` overrides the JSON endpoint;
 The guide also describes JavaScript map and editor component functions. Those
 are browser UI APIs, not HTTP endpoints, and are not implemented by this Rust
 client. In particular, the guide does not specify the underlying HTTP contract
-for the widget's bbox and geometry searches. Since this client uses blocking
-I/O, call it outside an async runtime or from a dedicated blocking thread.
+for the widget's bbox and geometry searches. 
 
 CI checks formatting, Clippy, tests and documentation on pushes and pull
 requests. Successful pushes to the default branch publish to crates.io using
