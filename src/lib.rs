@@ -20,7 +20,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 /// The public JSON gazetteer endpoint.
-pub const GAZETTEER_URL: &str = "https://inaadress.maaamet.ee/inaadress/gazetteer";
+pub const GAZETTEER_URL: &str = "https://aks.geoportaal.ee/inaks/inaadress/gazetteer";
+
+/// The public XML gazetteer endpoint.
+pub const XML_SERVICE_URL: &str = "https://aks.geoportaal.ee/inaks/inaadress/service";
 
 /// Address object types supported by object-based searches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +72,32 @@ pub enum History {
     Since(u16),
 }
 
+/// KOHU object type codes accepted by the POI and KNR filters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KohuType {
+    Type10,
+    Type11,
+    Type12,
+    Type13,
+    Type14,
+    Type15,
+    Type16,
+}
+
+impl KohuType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Type10 => "10",
+            Self::Type11 => "11",
+            Self::Type12 => "12",
+            Self::Type13 => "13",
+            Self::Type14 => "14",
+            Self::Type15 => "15",
+            Self::Type16 => "16",
+        }
+    }
+}
+
 /// Search criterion. Coordinates are the service's L-EST97 x (easting,
 /// six digits) and y (northing, seven digits), not latitude and longitude.
 #[derive(Debug, Clone, PartialEq)]
@@ -101,7 +130,17 @@ pub struct Search {
     pub building_data: Option<bool>,
     pub apartment_data: Option<bool>,
     pub technical_addresses: Option<bool>,
+    /// Include pending cadastral units (`ky`); the field name is retained for compatibility.
     pub unregistered_parcels: Option<bool>,
+    /// KOHU type codes applied to both POI and KNR searches.
+    pub kohu_types: Vec<KohuType>,
+    /// Limit KNR results to settlements, quarters, small islands and sub-municipalities.
+    pub local_regions_only: Option<bool>,
+    /// Match words containing diacritics.
+    pub match_diacritics: Option<bool>,
+    /// Coordinates may also accompany another criterion. A coordinate criterion
+    /// takes precedence over this field.
+    pub coordinates: Option<(f64, f64)>,
 }
 
 impl Search {
@@ -126,11 +165,20 @@ impl Search {
             apartment_data: None,
             technical_addresses: None,
             unregistered_parcels: None,
+            kohu_types: Vec::new(),
+            local_regions_only: None,
+            match_diacritics: None,
+            coordinates: None,
         }
     }
 
     pub fn address(address: impl Into<String>) -> Self {
         Self::new(Criterion::Address(address.into()))
+    }
+
+    /// Search for an address object version using the documented `##` prefix.
+    pub fn object_version(id: impl AsRef<str>) -> Self {
+        Self::address(format!("##{}", id.as_ref()))
     }
 
     pub fn features(mut self, features: impl IntoIterator<Item = Feature>) -> Self {
@@ -149,6 +197,12 @@ impl Search {
                 params.push(("x", x.to_string()));
                 params.push(("y", y.to_string()));
             }
+        }
+        if !matches!(self.criterion, Criterion::Coordinates { .. })
+            && let Some((x, y)) = self.coordinates
+        {
+            params.push(("x", x.to_string()));
+            params.push(("y", y.to_string()));
         }
         if !self.features.is_empty() {
             params.push((
@@ -182,10 +236,22 @@ impl Search {
             ("ehr2", self.apartment_data),
             ("tech", self.technical_addresses),
             ("ky", self.unregistered_parcels),
+            ("maPiirkond", self.local_regions_only),
+            ("iTappAsendus", self.match_diacritics),
         ] {
             if let Some(value) = value {
                 params.push((name, if value { "1" } else { "0" }.into()));
             }
+        }
+        if !self.kohu_types.is_empty() {
+            params.push((
+                "type",
+                self.kohu_types
+                    .iter()
+                    .map(|value| value.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ));
         }
         if let Some(value) = self.radius {
             params.push(("radius", value.to_string()));
@@ -209,6 +275,7 @@ impl Search {
 pub struct Client {
     http: reqwest::blocking::Client,
     endpoint: reqwest::Url,
+    xml_endpoint: reqwest::Url,
 }
 
 impl Default for Client {
@@ -222,12 +289,22 @@ impl Client {
         Self {
             http: reqwest::blocking::Client::new(),
             endpoint: GAZETTEER_URL.parse().expect("valid gazetteer URL"),
+            xml_endpoint: XML_SERVICE_URL.parse().expect("valid XML service URL"),
         }
     }
 
     pub fn with_endpoint(endpoint: reqwest::Url) -> Self {
         Self {
             endpoint,
+            ..Self::new()
+        }
+    }
+
+    /// Set separate JSON and XML endpoints, for example when using a proxy.
+    pub fn with_endpoints(endpoint: reqwest::Url, xml_endpoint: reqwest::Url) -> Self {
+        Self {
+            endpoint,
+            xml_endpoint,
             ..Self::new()
         }
     }
@@ -242,6 +319,28 @@ impl Client {
             .error_for_status()?
             .json()
     }
+
+    /// Query the XML service with the same search parameters. Returns the
+    /// complete XML document; the guide does not specify a complete XML schema.
+    pub fn search_xml(&self, search: &Search) -> Result<String, reqwest::Error> {
+        self.http
+            .get(self.xml_endpoint.clone())
+            .query(&search.parameters())
+            .send()?
+            .error_for_status()?
+            .text()
+    }
+
+    /// Request JSONP. The returned JavaScript is not evaluated by this library.
+    pub fn search_jsonp(&self, search: &Search, callback: &str) -> Result<String, reqwest::Error> {
+        self.http
+            .get(self.endpoint.clone())
+            .query(&search.parameters())
+            .query(&[("callback", callback)])
+            .send()?
+            .error_for_status()?
+            .text()
+    }
 }
 
 /// JSON gazetteer response. Unknown fields are retained for forward compatibility.
@@ -253,6 +352,33 @@ pub struct Response {
     pub appartments: Vec<Apartment>,
     pub error: Option<String>,
     pub host: Option<String>,
+    #[serde(default)]
+    pub pois: Vec<Poi>,
+    #[serde(default)]
+    pub knrs: Vec<PlaceName>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, Value>,
+}
+
+/// A point-of-interest search result.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Poi {
+    pub avalik_nimi: Option<String>,
+    pub avalik_alias: Option<String>,
+    pub tyyp: Option<String>,
+    pub tyyp_nimi: Option<String>,
+    pub andmeallikas: Option<String>,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, Value>,
+}
+
+/// A place-name register search result.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlaceName {
+    pub knr_id: Option<String>,
+    pub avalik_nimi: Option<String>,
+    pub tyyp_nimi: Option<String>,
+    pub kuju: Option<String>,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }
@@ -282,6 +408,17 @@ pub struct Address {
     pub viitepunkt_l: Option<String>,
     pub viitepunkt_b: Option<String>,
     pub kvaliteet: Option<String>,
+    pub kaugus: Option<String>,
+    pub olek: Option<String>,
+    pub koodaadress: Option<String>,
+    pub asum: Option<String>,
+    pub ehak: Option<String>,
+    pub ehakmk: Option<String>,
+    pub ehakov: Option<String>,
+    pub boundingbox: Option<String>,
+    pub g_boundingbox: Option<String>,
+    #[serde(default)]
+    pub poid: Vec<String>,
     #[serde(default)]
     pub appartments: Vec<Apartment>,
     #[serde(flatten)]
@@ -295,6 +432,7 @@ pub struct Apartment {
     pub ads_oid: Option<String>,
     pub adr_id: Option<String>,
     pub adob_id: Option<String>,
+    pub koodaadress: Option<String>,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }

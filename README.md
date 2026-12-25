@@ -1,8 +1,8 @@
 # kaardistama
 
 A Rust client for the Estonian Land and Spatial Development Board's
-[In-AKS address gazetteer](https://maaruum.ee/sites/default/files/documents/2026-06/in_aadress_developer_manual.pdf).
-It uses the JSON service and a blocking HTTP client.
+[In-AKS address gazetteer](In-AKS%20arendusjuhend.md).
+It uses a blocking HTTP client.
 
 ```toml
 [dependencies]
@@ -35,16 +35,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 `Criterion` also supports address IDs, object IDs, building IDs and L-EST97
-coordinates. The service uses x for easting (six digits) and y for northing
+coordinates. Use `Search::object_version` for ADOB_ID, and `Search::address`
+for a registry or cadastral identifier. Coordinates may also be combined with
+another search criterion using `Search::coordinates`. The service uses x for easting (six digits) and y for northing
 (seven digits). Optional `Search` fields expose supported filters; the service
 limits `results` to 100 and ignores it for coordinate searches. The service's
 own error code is returned in `Response::error`; network, HTTP and JSON errors
 are returned as `reqwest::Error`. Unknown response fields are retained in
-`other`. The default endpoint can be replaced using `Client::with_endpoint`.
+`other`. The documented `ky` flag is exposed as `unregistered_parcels` and
+includes pending cadastral units.
 
-This client covers the JSON gazetteer, not the browser map/editor component or
-the XML service. Since it uses blocking I/O, call it outside an async runtime or
-from a dedicated blocking thread.
+`Client::search` returns typed JSON results. `Client::search_xml` returns the XML
+service response as text, and `Client::search_jsonp` returns the JSONP response
+without executing it. `Client::with_endpoint` overrides the JSON endpoint;
+`Client::with_endpoints` overrides both JSON and XML endpoints.
+
+The guide also describes JavaScript map and editor component functions. Those
+are browser UI APIs, not HTTP endpoints, and are not implemented by this Rust
+client. In particular, the guide does not specify the underlying HTTP contract
+for the widget's bbox and geometry searches. Since this client uses blocking
+I/O, call it outside an async runtime or from a dedicated blocking thread.
 
 CI checks formatting, Clippy, tests and documentation on pushes and pull
 requests. Successful pushes to the default branch publish to crates.io using
