@@ -4,7 +4,9 @@ use std::{
     thread,
 };
 
-use kaardistama::{Apartments, Client, Criterion, Feature, History, KohuType, Search};
+use kaardistama::{
+    Apartments, ApiError, Client, ClientError, Criterion, Feature, History, KohuType, Search,
+};
 
 fn server(status: &str, body: &str) -> (Client, thread::JoinHandle<String>) {
     let (endpoint, handle) = server_endpoint(status, body);
@@ -75,26 +77,80 @@ fn coordinates_and_service_errors_are_preserved() {
     });
     search.nearest = Some(true);
     search.radius = Some(100);
-    let response = client.search(&search).unwrap();
+    let error = client.search(&search).unwrap_err();
     let request = handle.join().unwrap();
     assert!(request.contains("x=539621.34"));
     assert!(request.contains("y=6587208.36"));
     assert!(request.contains("nearest=1"));
     assert!(request.contains("radius=100"));
-    assert_eq!(response.error.as_deref(), Some("EIEESTI"));
-    assert!(response.addresses.is_empty());
+    assert!(matches!(
+        error,
+        ClientError::Api(ApiError::CoordinatesOutsideEstonia)
+    ));
 }
 
 #[test]
 fn propagates_http_errors() {
     let (client, handle) = server("500 Internal Server Error", "{}");
-    assert!(
-        client
-            .search(&Search::address("Tallinn"))
-            .unwrap_err()
-            .is_status()
-    );
+    assert!(matches!(
+        client.search(&Search::address("Tallinn")),
+        Err(ClientError::HttpStatus { status, body })
+            if status.as_u16() == 500 && body == "{}"
+    ));
     handle.join().unwrap();
+}
+
+#[test]
+fn parses_documented_codes_from_http_error_bodies() {
+    let (client, handle) = server("500 Internal Server Error", r#"{"error":"LYHITXT"}"#);
+    let error = client.search(&Search::address("x")).unwrap_err();
+    assert!(matches!(error, ClientError::Api(ApiError::TooShortText)));
+    handle.join().unwrap();
+}
+
+#[test]
+fn preserves_unknown_codes_and_service_messages() {
+    let (client, handle) = server("200 OK", r#"{"error":"NEW_ERROR_2"}"#);
+    assert!(matches!(
+        client.search(&Search::address("Tallinn")),
+        Err(ClientError::Api(ApiError::UnknownCode(code))) if code == "NEW_ERROR_2"
+    ));
+    handle.join().unwrap();
+
+    let (client, handle) = server("200 OK", r#"{"error":"Search failed; please retry"}"#);
+    assert!(matches!(
+        client.search(&Search::address("Tallinn")),
+        Err(ClientError::Api(ApiError::Message(message))) if message == "Search failed; please retry"
+    ));
+    handle.join().unwrap();
+}
+
+#[test]
+fn maps_all_documented_api_error_codes() {
+    let cases = [
+        ("LYHITXT", ApiError::TooShortText),
+        ("LYHITXT2", ApiError::TooShortAfterFiltering),
+        ("LYHITXT3", ApiError::TooShortAfterFailedSearch),
+        ("EIEESTI", ApiError::CoordinatesOutsideEstonia),
+        ("LIIGAYLDINE", ApiError::QueryTooGeneral),
+        ("EIEHAK", ApiError::InvalidEhak),
+        ("LYHIIn-AKSOID", ApiError::TooShortObjectId),
+        ("PIKKIn-AKSOID", ApiError::TooLongObjectId),
+        ("LYHITUNNUS", ApiError::TooShortRegistryId),
+        ("LYHIADRID", ApiError::TooShortAddressId),
+        ("LYHIADOBID", ApiError::TooShortObjectVersionId),
+        ("LYHIKYTUNNUS", ApiError::TooShortCadastralId),
+        ("EILIIK", ApiError::InvalidObjectType),
+        ("DBERROR", ApiError::Database),
+        ("error_500", ApiError::Database),
+    ];
+    for (wire, expected) in cases {
+        let body = format!(r#"{{"error":"{wire}"}}"#);
+        let (client, handle) = server("200 OK", &body);
+        let error = client.search(&Search::address("Tallinn")).unwrap_err();
+        assert!(matches!(error, ClientError::Api(actual) if actual == expected));
+        handle.join().unwrap();
+    }
 }
 
 #[test]
@@ -165,4 +221,17 @@ fn jsonp_sends_encoded_callback_and_returns_body() {
         r#"result({"addresses":[]})"#
     );
     assert!(handle.join().unwrap().contains("callback=result"));
+}
+
+#[test]
+fn jsonp_api_error_is_typed() {
+    let (client, handle) = server(
+        "500 Internal Server Error",
+        r#"testCallback({"error":"EIEHAK"})"#,
+    );
+    assert!(matches!(
+        client.search_jsonp(&Search::address("Tallinn"), "testCallback"),
+        Err(ClientError::Api(ApiError::InvalidEhak))
+    ));
+    handle.join().unwrap();
 }

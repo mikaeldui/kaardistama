@@ -14,7 +14,7 @@
 //! # }
 //! ```
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, error::Error as StdError, fmt};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -94,6 +94,134 @@ impl KohuType {
             Self::Type14 => "14",
             Self::Type15 => "15",
             Self::Type16 => "16",
+        }
+    }
+}
+
+/// An error reported by the In-AKS gazetteer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiError {
+    TooShortText,
+    TooShortAfterFiltering,
+    TooShortAfterFailedSearch,
+    CoordinatesOutsideEstonia,
+    QueryTooGeneral,
+    InvalidEhak,
+    TooShortObjectId,
+    TooLongObjectId,
+    TooShortRegistryId,
+    TooShortAddressId,
+    TooShortObjectVersionId,
+    TooShortCadastralId,
+    InvalidObjectType,
+    Database,
+    /// A service error message that is not one of the documented codes.
+    Message(String),
+    /// An error code not yet known to this client.
+    UnknownCode(String),
+}
+
+impl ApiError {
+    fn from_service_value(value: &str) -> Self {
+        match value {
+            "LYHITXT" => Self::TooShortText,
+            "LYHITXT2" => Self::TooShortAfterFiltering,
+            "LYHITXT3" => Self::TooShortAfterFailedSearch,
+            "EIEESTI" => Self::CoordinatesOutsideEstonia,
+            "LIIGAYLDINE" => Self::QueryTooGeneral,
+            "EIEHAK" => Self::InvalidEhak,
+            "LYHIIn-AKSOID" | "LYHIADSOID" => Self::TooShortObjectId,
+            "PIKKIn-AKSOID" | "PIKKADSOID" => Self::TooLongObjectId,
+            "LYHITUNNUS" => Self::TooShortRegistryId,
+            "LYHIADRID" => Self::TooShortAddressId,
+            "LYHIADOBID" => Self::TooShortObjectVersionId,
+            "LYHIKYTUNNUS" => Self::TooShortCadastralId,
+            "EILIIK" => Self::InvalidObjectType,
+            "DBERROR" | "error_500" => Self::Database,
+            value
+                if value
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') =>
+            {
+                Self::UnknownCode(value.to_owned())
+            }
+            value => Self::Message(value.to_owned()),
+        }
+    }
+
+    /// Returns the documented code for this error variant, or its original
+    /// value when the service sent an unknown code or free-form message.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::TooShortText => "LYHITXT",
+            Self::TooShortAfterFiltering => "LYHITXT2",
+            Self::TooShortAfterFailedSearch => "LYHITXT3",
+            Self::CoordinatesOutsideEstonia => "EIEESTI",
+            Self::QueryTooGeneral => "LIIGAYLDINE",
+            Self::InvalidEhak => "EIEHAK",
+            Self::TooShortObjectId => "LYHIIn-AKSOID",
+            Self::TooLongObjectId => "PIKKIn-AKSOID",
+            Self::TooShortRegistryId => "LYHITUNNUS",
+            Self::TooShortAddressId => "LYHIADRID",
+            Self::TooShortObjectVersionId => "LYHIADOBID",
+            Self::TooShortCadastralId => "LYHIKYTUNNUS",
+            Self::InvalidObjectType => "EILIIK",
+            Self::Database => "DBERROR",
+            Self::Message(message) | Self::UnknownCode(message) => message,
+        }
+    }
+}
+
+impl fmt::Display for ApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl StdError for ApiError {}
+
+impl<'de> Deserialize<'de> for ApiError {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::from_service_value(&value))
+    }
+}
+
+/// Failure while making or decoding a gazetteer request.
+#[derive(Debug)]
+pub enum ClientError {
+    Api(ApiError),
+    HttpStatus {
+        status: reqwest::StatusCode,
+        body: String,
+    },
+    Transport(reqwest::Error),
+    Decode(serde_json::Error),
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Api(error) => write!(f, "In-AKS API error: {error}"),
+            Self::HttpStatus { status, body } => {
+                write!(f, "In-AKS returned HTTP {status}: {body}")
+            }
+            Self::Transport(error) => write!(f, "In-AKS request failed: {error}"),
+            Self::Decode(error) => write!(f, "invalid In-AKS JSON response: {error}"),
+        }
+    }
+}
+
+impl StdError for ClientError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            Self::Transport(error) => Some(error),
+            Self::Decode(error) => Some(error),
+            Self::Api(error) => Some(error),
+            Self::HttpStatus { .. } => None,
         }
     }
 }
@@ -309,38 +437,68 @@ impl Client {
         }
     }
 
-    /// Performs a search. HTTP and JSON errors are returned as errors; the
-    /// service's own error code, if any, is available in [`Response::error`].
-    pub fn search(&self, search: &Search) -> Result<Response, reqwest::Error> {
-        self.http
-            .get(self.endpoint.clone())
-            .query(&search.parameters())
-            .send()?
-            .error_for_status()?
-            .json()
+    /// Performs a search. Documented service error codes are returned as
+    /// [`ClientError::Api`], including when the service uses a non-success HTTP
+    /// status. Other HTTP, transport, and JSON errors have distinct variants.
+    pub fn search(&self, search: &Search) -> Result<Response, ClientError> {
+        let body = self.get_text(self.endpoint.clone(), search, None)?;
+        let mut response: Response = serde_json::from_str(&body).map_err(ClientError::Decode)?;
+        if let Some(error) = response.error.take() {
+            return Err(ClientError::Api(error));
+        }
+        Ok(response)
     }
 
     /// Query the XML service with the same search parameters. Returns the
     /// complete XML document; the guide does not specify a complete XML schema.
-    pub fn search_xml(&self, search: &Search) -> Result<String, reqwest::Error> {
-        self.http
-            .get(self.xml_endpoint.clone())
-            .query(&search.parameters())
-            .send()?
-            .error_for_status()?
-            .text()
+    pub fn search_xml(&self, search: &Search) -> Result<String, ClientError> {
+        self.get_text(self.xml_endpoint.clone(), search, None)
     }
 
     /// Request JSONP. The returned JavaScript is not evaluated by this library.
-    pub fn search_jsonp(&self, search: &Search, callback: &str) -> Result<String, reqwest::Error> {
-        self.http
-            .get(self.endpoint.clone())
-            .query(&search.parameters())
-            .query(&[("callback", callback)])
-            .send()?
-            .error_for_status()?
-            .text()
+    pub fn search_jsonp(&self, search: &Search, callback: &str) -> Result<String, ClientError> {
+        self.get_text(self.endpoint.clone(), search, Some(callback))
     }
+
+    fn get_text(
+        &self,
+        endpoint: reqwest::Url,
+        search: &Search,
+        callback: Option<&str>,
+    ) -> Result<String, ClientError> {
+        let mut request = self.http.get(endpoint).query(&search.parameters());
+        if let Some(callback) = callback {
+            request = request.query(&[("callback", callback)]);
+        }
+        let response = request.send().map_err(ClientError::Transport)?;
+        let status = response.status();
+        let body = response.text().map_err(ClientError::Transport)?;
+        if status.is_success() {
+            if callback.is_some()
+                && let Some(error) = parse_api_error(&body)
+            {
+                return Err(ClientError::Api(error));
+            }
+            return Ok(body);
+        }
+        if let Some(error) = parse_api_error(&body) {
+            return Err(ClientError::Api(error));
+        }
+        Err(ClientError::HttpStatus { status, body })
+    }
+}
+
+fn parse_api_error(body: &str) -> Option<ApiError> {
+    let body = body.trim();
+    let json = if body.starts_with('{') {
+        body
+    } else {
+        let (_, json) = body.split_once('(')?;
+        json.strip_suffix(')')?.trim()
+    };
+    serde_json::from_str::<ErrorBody>(json)
+        .ok()
+        .map(|body| body.error)
 }
 
 /// JSON gazetteer response. Unknown fields are retained for forward compatibility.
@@ -350,7 +508,7 @@ pub struct Response {
     pub addresses: Vec<Address>,
     #[serde(default)]
     pub appartments: Vec<Apartment>,
-    pub error: Option<String>,
+    pub error: Option<ApiError>,
     pub host: Option<String>,
     #[serde(default)]
     pub pois: Vec<Poi>,
@@ -358,6 +516,11 @@ pub struct Response {
     pub knrs: Vec<PlaceName>,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    error: ApiError,
 }
 
 /// A point-of-interest search result.

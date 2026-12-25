@@ -40,10 +40,13 @@ for a registry or cadastral identifier. Coordinates may also be combined with
 another search criterion using `Search::coordinates`. The service uses x for easting (six digits) and y for northing
 (seven digits). Optional `Search` fields expose supported filters; the service
 limits `results` to 100 and ignores it for coordinate searches. The service's
-own error code is returned in `Response::error`; network, HTTP and JSON errors
-are returned as `reqwest::Error`. Unknown response fields are retained in
-`other`. The documented `ky` flag is exposed as `unregistered_parcels` and
-includes pending cadastral units.
+own errors are returned as `ClientError::Api(ApiError::...)`, including when the
+service sends the error in a non-success HTTP response. Documented error codes
+have dedicated `ApiError` variants; unrecognized codes and free-form messages
+are preserved as `UnknownCode` and `Message`. Other non-success HTTP responses,
+transport failures and invalid JSON have separate `ClientError` variants.
+Unknown response fields are retained in `other`. The documented `ky` flag is
+exposed as `unregistered_parcels` and includes pending cadastral units.
 
 `Client::search` returns typed JSON results. `Client::search_xml` returns the XML
 service response as text, and `Client::search_jsonp` returns the JSONP response
